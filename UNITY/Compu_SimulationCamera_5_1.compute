@@ -1,0 +1,400 @@
+#pragma kernel CSMain
+
+#define SAMPLES_PER_FRAME 64
+
+struct Ray {
+    float3 origin;
+    float3 direction;
+    float wavelength; 
+};
+
+struct HitRecord {
+    bool didIntersect;
+    float t;
+    float3 position;
+    float3 normal;
+    int materialID;    
+};
+
+// --- Buffers & Textures ---
+Texture2D<float4> BackgroundSource;      
+Texture2D<float> _CameraDepthTexture;    
+RWTexture2D<float4> Result;              
+RWTexture2D<float4> AccumulationBuffer;
+RWTexture2D<float4> SensorBuffer;        
+
+SamplerState sampler_linear_clamp;
+
+// --- Uniforms & Transform Matrices ---
+float4x4 _CameraToWorld;
+float4x4 _CameraInverseProjection;
+float4 _ZBufferParams;
+float _Time;
+int _SampleIndex;
+
+float4x4 _SensorLocalToWorld;
+float4x4 _SensorWorldToLocal;
+float2 _SensorExtents; 
+float _PinholeDistance; 
+
+// --- PRNG Subsystem ---
+uint GenerateSeed(uint2 id, uint width, float time) {
+    uint timeSeed = asuint(time);
+    uint state = id.y * width + id.x;
+    state ^= timeSeed;
+    state = state * 277803737u + 289133645u;
+    return state;
+}
+
+float NextRandom(inout uint state) {
+    state = state * 747796405u + 289133645u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (float)((word >> 22u) ^ word) / 4294967295.0f;
+}
+
+float3 RandomInUnitSphere(inout uint state) {
+    while (true) {
+        float3 p = float3(NextRandom(state)*2.0f-1.0f, NextRandom(state)*2.0f-1.0f, NextRandom(state)*2.0f-1.0f);
+        if (dot(p, p) < 1.0f) return p;
+    }
+    return float3(0,0,0);
+}
+
+uint Hash1D(int value) {
+    uint x = asuint(value);
+    uint hash = x * 73856093u ^ 19349663u;
+    hash = (hash ^ (hash >> 16)) * 451351241u;
+    return (hash ^ (hash >> 15)) * 132412589u;
+}
+
+// --- Spectral Curve Data Evaluation ---
+float EvaluateSpectralReflectance(int matID, float wavelength, float3 hitPosition) {
+    if (matID == 1) return lerp(0.01f, 0.98f, smoothstep(580.0f, 610.0f, wavelength));
+    if (matID == 2 || matID == 3) { 
+        float scale = 1.0f;
+        float lineWidth = 0.04f; 
+        float2 gridLoc = abs(frac(hitPosition.xz / scale - 0.5f) - 0.5f) / lineWidth;
+        float isLine = 1.0f - min(min(gridLoc.x, gridLoc.y), 1.0f);
+        int tileRow = int(floor(hitPosition.z / scale)); 
+        int tileCol = int(floor(hitPosition.x / scale));
+        int colorPick = (tileCol % 2 == 0) ? int(Hash1D(tileCol) % 6u) : int(Hash1D(tileRow) % 6u);
+        
+        float tileReflectance = 0.05f;
+        if (colorPick == 0)      tileReflectance = lerp(0.05f, 0.95f, smoothstep(580.0f, 620.0f, wavelength));
+        else if (colorPick == 1) tileReflectance = lerp(0.05f, 0.95f, smoothstep(490.0f, 520.0f, wavelength) * (1.0f - smoothstep(560.0f, 590.0f, wavelength)));
+        else if (colorPick == 2) tileReflectance = lerp(0.05f, 0.95f, 1.0f - smoothstep(480.0f, 510.0f, wavelength));
+        else if (colorPick == 3) tileReflectance = lerp(0.05f, 0.95f, smoothstep(520.0f, 550.0f, wavelength));
+        else if (colorPick == 4) tileReflectance = lerp(0.05f, 0.95f, 1.0f - smoothstep(560.0f, 590.0f, wavelength));
+        else                     tileReflectance = lerp(0.05f, 0.95f, (1.0f - smoothstep(490.0f, 520.0f, wavelength)) + smoothstep(600.0f, 640.0f, wavelength));
+        return lerp(tileReflectance, 0.95f, isLine);
+    }
+    if (matID == 5) return 1.0f;
+    if (matID == 6) return 1.0f;
+    // Visual Pinhole Indicator Material
+    return 0.0f;
+}
+
+float EvaluateEmission(int matID, float wavelength) {
+    if (matID == 4) return 12.0f;
+    return 0.0f;
+}
+
+float EvaluateSkyEmission(float wavelength, float3 rayDir) { 
+    return 0.0f;
+}
+
+float3 WavelengthToXYZ(float wave) {
+    float x1 = 1.065f * exp(-0.5f * ((wave - 595.8f) / 33.4f) * ((wave - 595.8f) / 33.4f));
+    float x2 = 0.366f * exp(-0.5f * ((wave - 446.8f) / 18.2f) * ((wave - 446.8f) / 18.2f));
+    return float3(x1 + x2, 1.014f * exp(-0.5f * ((wave - 556.4f) / 40.4f) * ((wave - 556.4f) / 40.4f)), 1.839f * exp(-0.5f * ((wave - 446.8f) / 22.7f) * ((wave - 446.8f) / 22.7f)));
+}
+
+float3 XYZToRGB(float3 xyz) {
+    return float3(2.975424f * xyz.x - 1.402930f * xyz.y - 0.453346f * xyz.z, -0.923164f * xyz.x + 1.832263f * xyz.y + 0.035174f * xyz.z, 0.053158f * xyz.x - 1.936616f * xyz.y + 1.050730f * xyz.z);
+}
+
+// --- Intersections ---
+void IntersectSphere(Ray ray, inout HitRecord bestHit, float3 center, float radius, int matID) {
+    float3 oc = ray.origin - center;
+    float b = dot(oc, ray.direction);
+    float c = dot(oc, oc) - radius * radius;
+    float discriminant = b * b - c;
+    if (discriminant < 0.0f) return;
+    float t = -b - sqrt(discriminant);
+    if (t <= 0.001f) t = -b + sqrt(discriminant);
+    if (t > 0.001f && t < bestHit.t) {
+        bestHit.didIntersect = true;
+        bestHit.t = t;
+        bestHit.position = ray.origin + t * ray.direction;
+        bestHit.normal = normalize(bestHit.position - center);
+        bestHit.materialID = matID;
+    }
+}
+
+void IntersectPlane(Ray ray, inout HitRecord bestHit, float3 planeOrigin, float3 planeNormal, int matID) {
+    float denom = dot(planeNormal, ray.direction);
+    if (abs(denom) > 1e-6f) {
+        float t = dot(planeOrigin - ray.origin, planeNormal) / denom;
+        if (t > 0.001f && t < bestHit.t) {
+            bestHit.didIntersect = true;
+            bestHit.t = t;
+            bestHit.position = ray.origin + t * ray.direction;
+            bestHit.normal = planeNormal; bestHit.materialID = matID;
+        }
+    }
+}
+
+void IntersectTransformedSensorPlane(Ray ray, inout HitRecord bestHit, int matID) {
+    float3 localOrigin = mul(_SensorWorldToLocal, float4(ray.origin, 1.0f)).xyz;
+    float3 localDirection = normalize(mul(_SensorWorldToLocal, float4(ray.direction, 0.0f)).xyz);
+
+    float denom = localDirection.y;
+    if (abs(denom) > 1e-6f) {
+        float t = -localOrigin.y / denom;
+        if (t > 0.001f && t < bestHit.t) {
+            float3 localHitPos = localOrigin + t * localDirection;
+            if (abs(localHitPos.x) <= _SensorExtents.x && abs(localHitPos.z) <= _SensorExtents.y) {
+                bestHit.didIntersect = true;
+                bestHit.t = t;
+                bestHit.position = ray.origin + t * ray.direction;
+                bestHit.normal = normalize(mul(_SensorLocalToWorld, float4(0.0f, 1.0f, 0.0f, 0.0f)).xyz);
+                bestHit.materialID = matID;
+            }
+        }
+    }
+}
+
+[numthreads(32, 32, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    uint width, height;
+    Result.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+    
+    uint rngState = GenerateSeed(id.xy, width, _Time);
+    float2 uvScreen = float2(id.xy) / float2(width, height);
+    float3 unityColor = BackgroundSource.SampleLevel(sampler_linear_clamp, uvScreen, 0).xyz;
+    float rawDepth = _CameraDepthTexture.SampleLevel(sampler_linear_clamp, uvScreen, 0);
+    float unityObjectDistance = 1.0f / (_ZBufferParams.z * rawDepth + _ZBufferParams.w);
+    if (unityObjectDistance >= 999.0f) unityColor = float3(0.0f, 0.0f, 0.0f);
+    bool fallbackToUnityRasterizer = false;
+    float4 centerClip = float4(uvScreen.x * 2.0f - 1.0f, uvScreen.y * 2.0f - 1.0f, 0.0f, 1.0f);
+    float4 centerView = mul(_CameraInverseProjection, centerClip); centerView /= centerView.w;
+    Ray centerRay; centerRay.origin = _CameraToWorld._m03_m13_m23; centerRay.direction = normalize(mul(_CameraToWorld, float4(centerView.xyz, 0.0f)).xyz);
+    
+    // Compute Pinhole Position for reference
+    float3 sensorNormal = normalize(mul(_SensorLocalToWorld, float4(0.0f, 1.0f, 0.0f, 0.0f)).xyz);
+    float3 sensorCenterWorld = mul(_SensorLocalToWorld, float4(0.0f, 0.0f, 0.0f, 1.0f)).xyz;
+    float3 pinholeWorldPos = sensorCenterWorld + sensorNormal * _PinholeDistance;
+
+    HitRecord centerHit;
+    centerHit.didIntersect = false; centerHit.t = 1e20f;
+    IntersectSphere(centerRay, centerHit, float3(0.0f, 0.0f, 5.0f), 1.5f, 1);
+    IntersectPlane(centerRay, centerHit, float3(0.0f, -1.5f, 0.0f), float3(0.0f, 1.0f, 0.0f), 2);
+    IntersectSphere(centerRay, centerHit, float3(3.0f, 4.0f, 5.0f), 0.8f, 4);
+    IntersectTransformedSensorPlane(centerRay, centerHit, 5);
+    IntersectSphere(centerRay, centerHit, pinholeWorldPos, 0.08f, 6); // Trace Pinhole Indicator Sphere (Material ID 6)
+
+    if ((centerHit.didIntersect && centerHit.t > unityObjectDistance) || (!centerHit.didIntersect && unityObjectDistance < 999.0f)) fallbackToUnityRasterizer = true;
+    if (fallbackToUnityRasterizer) {
+        float blendFactor = 1.0f / (float)_SampleIndex;
+        float3 accumulatedRGB = lerp(AccumulationBuffer[id.xy].xyz, unityColor, blendFactor);
+        AccumulationBuffer[id.xy] = float4(accumulatedRGB, 1.0f);
+        Result[id.xy] = float4(pow(accumulatedRGB / (accumulatedRGB + 1.0f), 1.0f / 2.2f), 1.0f);
+        return;
+    }
+
+    // If the main raster/camera view hits our yellow visualization pinhole indicator sphere directly
+    if (centerHit.didIntersect && centerHit.materialID == 6) {
+        float blendFactor = 1.0f / (float)_SampleIndex;
+        float3 yellowColor = float3(1.0f, 0.9f, 0.0f); // Solid yellow representation
+        float3 accumulatedRGB = lerp(AccumulationBuffer[id.xy].xyz, yellowColor, blendFactor);
+        AccumulationBuffer[id.xy] = float4(accumulatedRGB, 1.0f);
+        Result[id.xy] = float4(pow(accumulatedRGB, 1.0f / 2.2f), 1.0f);
+        return;
+    }
+
+    // =========================================================================
+    // MODIFIED: PINHOLE CAMERA SIMULATION BLOCK
+    // =========================================================================
+    HitRecord directSensorHit;
+    directSensorHit.didIntersect = false;
+    directSensorHit.t = 1e20f;
+    IntersectTransformedSensorPlane(centerRay, directSensorHit, 5);
+
+    if (directSensorHit.didIntersect) {
+        float3 pixelWorldPos = directSensorHit.position;
+        
+        // 1. Calculate direction vector pointing from PINHOLE towards the SENSOR PLANE
+        float3 forwardDir = normalize(pixelWorldPos - pinholeWorldPos);
+        
+        // 2. Invert direction to point completely away/OPPOSITE from the sensor plane
+        float3 inverseDir = forwardDir * -1.0f;
+        
+        Ray pinholeRay;
+        pinholeRay.origin = pinholeWorldPos; // Origins at the pinhole point
+        pinholeRay.direction = inverseDir;   // Shoots outward into the scene
+        pinholeRay.wavelength = 550.0f; 
+
+        HitRecord pinholeSceneHit;
+        pinholeSceneHit.didIntersect = false;
+        pinholeSceneHit.t = 1e20f;
+        
+        // Intersection check calculations (Skipping ID 6 to prevent self-intersection)
+        IntersectSphere(pinholeRay, pinholeSceneHit, float3(0.0f, 0.0f, 5.0f), 1.5f, 1);     // ID 1: Sphere Ball
+        IntersectPlane(pinholeRay, pinholeSceneHit, float3(0.0f, -1.5f, 0.0f), float3(0.0f, 1.0f, 0.0f), 2); // ID 2: Floor Plane
+        IntersectSphere(pinholeRay, pinholeSceneHit, float3(3.0f, 4.0f, 5.0f), 0.8f, 4);     // ID 4: Light Source
+
+        // Color attribution rule checks
+        float3 pinholeColor = float3(1.0f, 1.0f, 1.0f); // Default background if nothing is hit (White)
+        
+        if (pinholeSceneHit.didIntersect) {
+            if (pinholeSceneHit.materialID == 1) {
+                pinholeColor = float3(0.0f, 0.0f, 1.0f); // Solid Blue if path intersects the Sphere Ball
+            } else {
+                pinholeColor = float3(1.0f, 0.0f, 0.0f); // Solid Red if path intersects any other geometry
+            }
+        }
+
+        float blendFactor = 1.0f / (float)_SampleIndex;
+        float3 accumulatedRGB = lerp(AccumulationBuffer[id.xy].xyz, pinholeColor, blendFactor);
+        AccumulationBuffer[id.xy] = float4(accumulatedRGB, 1.0f);
+        
+        Result[id.xy] = float4(pow(accumulatedRGB, 1.0f / 2.2f), 1.0f);
+        return;
+    }
+
+    // =========================================================
+    // UNCHANGED: INNER SAMPLE LOOP (Brute Force Spectral Path Tracer)
+    // =========================================================
+    float3 accumulatedFrameRGB = float3(0.0f, 0.0f, 0.0f);
+    float skyPixelsAccumulator = 0.0f;
+
+    for (int smpl = 0; smpl < SAMPLES_PER_FRAME; smpl++) {
+        float2 uv = (float2(id.xy) + float2(NextRandom(rngState), NextRandom(rngState))) / float2(width, height) * 2.0f - 1.0f;
+        float4 clipPos = float4(uv.x, uv.y, 0.0f, 1.0f);
+        float4 viewDir = mul(_CameraInverseProjection, clipPos); viewDir /= viewDir.w;
+
+        Ray ray;
+        ray.origin = _CameraToWorld._m03_m13_m23;
+        ray.direction = normalize(mul(_CameraToWorld, float4(viewDir.xyz, 0.0f)).xyz);
+        ray.wavelength = 380.0f + NextRandom(rngState) * 400.0f;
+
+        float throughput = 1.0f;        
+        float finalSpectralRadiance = 0.0f;
+        int maxBounces = 7; 
+        bool sampleHitSkyDirectly = false;
+        for (int i = 0; i < maxBounces; i++) {
+            HitRecord hit;
+            hit.didIntersect = false; hit.t = 1e20f;
+            IntersectSphere(ray, hit, float3(0.0f, 0.0f, 5.0f), 1.5f, 1);
+            IntersectPlane(ray, hit, float3(0.0f, -1.5f, 0.0f), float3(0.0f, 1.0f, 0.0f), 2);
+            IntersectSphere(ray, hit, float3(3.0f, 4.0f, 5.0f), 0.8f, 4);
+            IntersectTransformedSensorPlane(ray, hit, 5);
+            IntersectSphere(ray, hit, pinholeWorldPos, 0.08f, 6); // Path tracer mapping visibility setup
+            
+            if (hit.didIntersect) {
+                if (hit.materialID == 6) {
+                    finalSpectralRadiance += 5.0f * throughput; 
+                    break;
+                }
+
+                if (hit.materialID == 5) {
+                    float3 localPos = mul(_SensorWorldToLocal, float4(hit.position, 1.0f)).xyz;
+                    float u = (localPos.x / _SensorExtents.x) * 0.5f + 0.5f;
+                    float v = (localPos.z / _SensorExtents.y) * 0.5f + 0.5f;
+                    uint sWidth, sHeight; SensorBuffer.GetDimensions(sWidth, sHeight);
+                    int2 sensorPixelCoord = int2(u * (float)sWidth, v * (float)sHeight);
+                    if (sensorPixelCoord.x >= 0 && sensorPixelCoord.x < (int)sWidth && sensorPixelCoord.y >= 0 && sensorPixelCoord.y < (int)sHeight) {
+                        float3 sXYZ = WavelengthToXYZ(ray.wavelength) * finalSpectralRadiance * throughput * (400.0f * 0.00535f);
+                        float3 sRGB = max(XYZToRGB(sXYZ), 0.0f);
+                        float sBlend = 1.0f / (float)_SampleIndex;
+                        SensorBuffer[sensorPixelCoord] = float4(lerp(SensorBuffer[sensorPixelCoord].xyz, sRGB, sBlend), 1.0f);
+                    }
+                }
+
+                if (hit.materialID == 4) { 
+                    finalSpectralRadiance += EvaluateEmission(hit.materialID, ray.wavelength) * throughput;
+                    break; 
+                }
+
+                if (hit.materialID == 1) {
+                    float wNorm = ray.wavelength / 1000.0f;
+                    float iorGlass = 1.50f + 0.015f / (wNorm * wNorm);
+                    float3 incident = ray.direction;
+                    
+                    float roughness = 0.25f;
+                    float3 randomDir = RandomInUnitSphere(rngState);
+                    float3 microNormal = normalize(hit.normal + randomDir * roughness);
+                    float3 normal = microNormal;
+                    float etaI = 1.0f;
+                    float etaT = iorGlass;
+                    if (dot(incident, normal) > 0.0f) {
+                        normal = -normal;
+                        etaI = iorGlass;
+                        etaT = 1.0f;
+                    }
+
+                    float eta = etaI / etaT;
+                    float cosThetaI = min(dot(-incident, normal), 1.0f);
+                    float sinThetaT2 = eta * eta * (1.0f - cosThetaI * cosThetaI);
+                    if (sinThetaT2 > 1.0f) {
+                        ray.direction = reflect(incident, normal);
+                        ray.origin = hit.position + hit.normal * 0.001f;
+                    } 
+                    else {
+                        float cosTheta = (etaI > etaT) ? sqrt(1.0f - sinThetaT2) : cosThetaI;
+                        float r0 = (etaI - etaT) / (etaI + etaT);
+                        r0 = r0 * r0;
+                        float fresnel = r0 + (1.0f - r0) * pow(1.0f - cosTheta, 5.0f);
+                        if (NextRandom(rngState) < fresnel) {
+                            ray.direction = reflect(incident, normal);
+                            ray.origin = hit.position + hit.normal * 0.001f;
+                        } else {
+                            float cosThetaT = sqrt(1.0f - sinThetaT2);
+                            ray.direction = normalize(eta * incident + (eta * cosThetaI - cosThetaT) * normal);
+                            ray.origin = hit.position - hit.normal * 0.001f;
+                        }
+                    }
+                    
+                    if (dot(ray.direction, hit.normal) * dot(incident, hit.normal) > 0.0f && sinThetaT2 <= 1.0f) {
+                        if(dot(ray.direction, hit.normal) > 0.0f) 
+                            break;
+                    }
+
+                    throughput *= EvaluateSpectralReflectance(hit.materialID, ray.wavelength, hit.position);
+                }
+                else {
+                    ray.origin = hit.position + hit.normal * 0.001f;
+                    ray.direction = normalize(hit.normal + RandomInUnitSphere(rngState));
+                    throughput *= EvaluateSpectralReflectance(hit.materialID, ray.wavelength, hit.position) * max(dot(hit.normal, ray.direction), 0.0f) * 2.0f;
+                }
+
+                if (i > 3 && throughput < 0.1f) {
+                    float continuationProbability = max(0.05f, throughput);
+                    if (NextRandom(rngState) > continuationProbability) break;
+                    throughput /= continuationProbability;
+                }
+            } 
+            else {
+                if (i == 0) sampleHitSkyDirectly = true;
+                else finalSpectralRadiance += EvaluateSkyEmission(ray.wavelength, ray.direction) * throughput;
+                break;
+            }
+        }
+
+        if (sampleHitSkyDirectly) skyPixelsAccumulator += 1.0f;
+        else accumulatedFrameRGB += max(XYZToRGB(WavelengthToXYZ(ray.wavelength) * finalSpectralRadiance * (400.0f * 0.00535f)), 0.0f);
+    }
+
+    float3 frameRGB = float3(0.0f, 0.0f, 0.0f);
+    bool hitSkyDirectly = (skyPixelsAccumulator / (float)SAMPLES_PER_FRAME) > 0.5f;
+    if (hitSkyDirectly) frameRGB = float3(0.0f, 0.0f, 0.0f);
+    else frameRGB = accumulatedFrameRGB / (float)SAMPLES_PER_FRAME;
+
+    float blendFactor = 1.0f / (float)_SampleIndex;
+    float3 accumulatedRGB = lerp(AccumulationBuffer[id.xy].xyz, frameRGB, blendFactor);
+    AccumulationBuffer[id.xy] = float4(accumulatedRGB, 1.0f);
+    
+    float3 tonemappedRGB = accumulatedRGB / (accumulatedRGB + float3(1.0f, 1.0f, 1.0f));
+    Result[id.xy] = hitSkyDirectly ? float4(0.0f, 0.0f, 0.0f, 1.0f) : float4(pow(tonemappedRGB, 1.0f / 2.2f), 1.0f);
+}
